@@ -199,6 +199,14 @@ typedef NS_ENUM(NSInteger, JBErrorCode) {
     jbinfo_initialize_boot_constants();
     libjailbreak_translation_init();
     libjailbreak_IOSurface_primitives_init();
+    termdiag("doExploitation: after init kread=%p kwrite=%p physread=%p physwrite=%p phystokv=%p vtophys=%p kalloc_g=%p kalloc_l=%p kfree=%p kmap=%p kcall=%p kexec=%p physaccess=%p",
+        (void *)gPrimitives.kreadbuf, (void *)gPrimitives.kwritebuf,
+        (void *)gPrimitives.physreadbuf, (void *)gPrimitives.physwritebuf,
+        (void *)gPrimitives.phystokv, (void *)gPrimitives.vtophys,
+        (void *)gPrimitives.kalloc_global, (void *)gPrimitives.kalloc_local,
+        (void *)gPrimitives.kfree_global, (void *)gPrimitives.kmap,
+        (void *)gPrimitives.kcall, (void *)gPrimitives.kexec,
+        (void *)gPrimitives.physaccess_mapped);
     
     if (pacBypass) {
         [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:DOLocalizedString(@"Bypassing PAC (%@)"), pacBypass.name] debug:NO];
@@ -235,6 +243,15 @@ typedef NS_ENUM(NSInteger, JBErrorCode) {
 
 - (NSError *)buildPhysRWPrimitive
 {
+    if (primitives_uses_papt_writes()) {
+        // Terminus-only SPTM mode: physrw_pte_handoff allocates page tables and
+        // writes SPTM metadata via physwrite, which faults under SPRR. Keep the
+        // Terminus kread/kwrite primitives (with physical-aperture writes) instead.
+        termdiag("buildPhysRWPrimitive: Terminus-only mode, skipping physrw_pte (kread=%p kwrite=%p physwrite=%p phystokv=%p vtophys=%p)",
+            (void *)gPrimitives.kreadbuf, (void *)gPrimitives.kwritebuf,
+            (void *)gPrimitives.physwritebuf, (void *)gPrimitives.phystokv, (void *)gPrimitives.vtophys);
+        return nil;
+    }
     int r = -1;
     if (device_supports_physrw_pte()) {
         r = libjailbreak_physrw_pte_init(false, 0);
@@ -260,35 +277,48 @@ typedef NS_ENUM(NSInteger, JBErrorCode) {
 {
     uint64_t proc = proc_self();
     uint64_t ucred = proc_ucred(proc);
-    
+    termdiag("elevatePrivileges: proc=%#llx ucred=%#llx proc_ro=%#llx svuidOff=%u uidOff=%u labelOff=%u csflagsOff=%u",
+        proc, ucred, kread_ptr(proc + koffsetof(proc, proc_ro)),
+        koffsetof(proc, svuid), koffsetof(ucred, uid), koffsetof(ucred, label),
+        koffsetof(proc_ro, csflags));
+
     // Get uid 0
+    termdiag("elevatePrivileges: writing proc svuid (direct proc)");
     kwrite32(proc + koffsetof(proc, svuid), 0);
+    termdiag("elevatePrivileges: writing ucred svuid/ruid/uid");
     kwrite32(ucred + koffsetof(ucred, svuid), 0);
     kwrite32(ucred + koffsetof(ucred, ruid), 0);
     kwrite32(ucred + koffsetof(ucred, uid), 0);
-    
+
     // Get gid 0
+    termdiag("elevatePrivileges: writing proc svgid (direct proc)");
     kwrite32(proc + koffsetof(proc, svgid), 0);
+    termdiag("elevatePrivileges: writing ucred rgid/svgid/groups");
     kwrite32(ucred + koffsetof(ucred, rgid), 0);
     kwrite32(ucred + koffsetof(ucred, svgid), 0);
     kwrite32(ucred + koffsetof(ucred, groups), 0);
-    
+
     // Add P_SUGID
     uint32_t flag = kread32(proc + koffsetof(proc, flag));
     if ((flag & P_SUGID) != 0) {
         flag &= P_SUGID;
+        termdiag("elevatePrivileges: writing proc flag %#x", flag);
         kwrite32(proc + koffsetof(proc, flag), flag);
     }
-    
+
+    termdiag("elevatePrivileges: after uid/gid writes getuid=%d getgid=%d", getuid(), getgid());
     if (getuid() != 0) return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedGetRoot userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithFormat:@"Failed to get root, uid still %d", getuid()]}];
     if (getgid() != 0) return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedGetRoot userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithFormat:@"Failed to get root, gid still %d", getgid()]}];
-    
+
     // Unsandbox
     uint64_t label = kread_ptr(ucred + koffsetof(ucred, label));
+    termdiag("elevatePrivileges: writing mac label %#llx slot 1", label);
     mac_label_set(label, 1, -1);
+    termdiag("elevatePrivileges: mac label done, checking /var");
     NSError *error = nil;
     [[NSFileManager defaultManager] contentsOfDirectoryAtPath:@"/var" error:&error];
     if (error) return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedUnsandbox userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithFormat:@"Failed to unsandbox, /var does not seem accessible (%s)", error.description.UTF8String]}];
+    termdiag("elevatePrivileges: unsandbox OK");
     setenv("HOME", "/var/root", true);
     setenv("CFFIXED_USER_HOME", "/var/root", true);
     setenv("TMPDIR", "/var/tmp", true);
@@ -315,11 +345,13 @@ typedef NS_ENUM(NSInteger, JBErrorCode) {
     *pain = strdup("/var/tmp");*/
     
     // Get CS_PLATFORM_BINARY
+    termdiag("elevatePrivileges: writing csflags (proc_ro csflags)");
     proc_csflags_set(proc, CS_PLATFORM_BINARY);
     uint32_t csflags;
     csops(getpid(), CS_OPS_STATUS, &csflags, sizeof(csflags));
+    termdiag("elevatePrivileges: done csflags=%#x", csflags);
     if (!(csflags & CS_PLATFORM_BINARY)) return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedPlatformize userInfo:@{NSLocalizedDescriptionKey:@"Failed to get CS_PLATFORM_BINARY"}];
-    
+
     return nil;
 }
 
@@ -340,9 +372,12 @@ typedef NS_ENUM(NSInteger, JBErrorCode) {
         else if (ksymbol_txm(txm_developer_mode_storage)) {
             developer_mode_storage = ksymbol_txm(txm_developer_mode_storage);
         }
-
+        termdiag("ensureDevModeEnabled: developer_mode_enabled sym=%#llx txm_storage=%#llx storage=%#llx current=%u",
+            ksymbol(developer_mode_enabled), ksymbol_txm(txm_developer_mode_storage), developer_mode_storage,
+            developer_mode_storage ? kread8(developer_mode_storage) : 0);
         if (developer_mode_storage) {
             kwrite8(developer_mode_storage, 1);
+            termdiag("ensureDevModeEnabled: wrote 1, readback=%u", kread8(developer_mode_storage));
         }
     }
     return nil;
@@ -350,13 +385,17 @@ typedef NS_ENUM(NSInteger, JBErrorCode) {
 
 - (NSError *)loadBasebinTrustcache
 {
+    termdiag("loadBasebinTrustcache: building from path %s", JBROOT_PATH("/basebin/basebin.tc"));
     trustcache_file_v1 *basebinTcFile = NULL;
     if (trustcache_file_build_from_path(JBROOT_PATH("/basebin/basebin.tc"), &basebinTcFile) == 0) {
+        termdiag("loadBasebinTrustcache: uploading length=%u", basebinTcFile->length);
         int r = trustcache_file_upload_with_uuid(basebinTcFile, BASEBIN_TRUSTCACHE_UUID);
+        termdiag("loadBasebinTrustcache: upload result=%d", r);
         free(basebinTcFile);
         if (r != 0) return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedBasebinTrustcache userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Failed to upload BaseBin trustcache: %d", r]}];
         return nil;
     }
+    termdiag("loadBasebinTrustcache: failed to build trustcache file");
     return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedBasebinTrustcache userInfo:@{NSLocalizedDescriptionKey : @"Failed to load BaseBin trustcache"}];
 }
 
@@ -381,6 +420,13 @@ void *boomerang_server(struct boomerang_info *info)
 
 - (NSError *)injectLaunchdHook
 {
+    if (primitives_uses_papt_writes()) {
+        // Stage 1 SPTM/Terminus test: boomerang launchdhook still requests a
+        // physrw_pte handoff which writes SPTM-managed page-table metadata.
+        // Stop cleanly here for now so we can validate all prior stages.
+        termdiag("injectLaunchdHook: skipped for Terminus-only Stage 1 test");
+        return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedLaunchdInjection userInfo:@{NSLocalizedDescriptionKey : @"Terminus-only test: launchd injection skipped"}];
+    }
     // Host a boomerang server that will be used by launchdhook to get the jailbreak primitives from this app
     mach_port_t serverPort = MACH_PORT_NULL;
     mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &serverPort);
@@ -561,16 +607,18 @@ void *boomerang_server(struct boomerang_info *info)
     if (@available(iOS 17.0, *)) {
         uint64_t proc = proc_self();
         uint64_t ucred = proc_ucred(proc);
+        termdiag("cleanUpPostExploitation: restoring ucred=%#llx to 501", ucred);
 
         // Get uid 0
         kwrite32(ucred + koffsetof(ucred, svuid), 501);
         kwrite32(ucred + koffsetof(ucred, ruid), 501);
         kwrite32(ucred + koffsetof(ucred, uid), 501);
-        
+
         // Get gid 0
         kwrite32(ucred + koffsetof(ucred, rgid), 501);
         kwrite32(ucred + koffsetof(ucred, svgid), 501);
         kwrite32(ucred + koffsetof(ucred, groups), 501);
+        termdiag("cleanUpPostExploitation: done uid=%d gid=%d", getuid(), getgid());
     }
 
     return nil;
@@ -601,47 +649,64 @@ void *boomerang_server(struct boomerang_info *info)
     gSystemInfo.jailbreakSettings.markAppsAsDebugged = appJITEnabled;
     gSystemInfo.jailbreakSettings.jetsamMultiplier = jetsamMultiplierOption ? (jetsamMultiplierOption.doubleValue / 2) : 0;
     
+    termdiag("stage: buildPhysRWPrimitive");
     [[DOUIManager sharedInstance] sendLog:DOLocalizedString(@"Building Phys R/W Primitive") debug:NO];
     *errOut = [self buildPhysRWPrimitive];
+    termdiag("stage: buildPhysRWPrimitive done err=%s", *errOut ? (*errOut).localizedDescription.UTF8String : "nil");
     if (*errOut) {
         [self cleanUpExploits];
         return;
     }
+    termdiag("stage: cleanUpExploits");
     [[DOUIManager sharedInstance] sendLog:DOLocalizedString(@"Cleaning Up Exploits") debug:NO];
     *errOut = [self cleanUpExploits];
+    termdiag("stage: cleanUpExploits done err=%s kread=%p kwrite=%p", *errOut ? (*errOut).localizedDescription.UTF8String : "nil",
+        (void *)gPrimitives.kreadbuf, (void *)gPrimitives.kwritebuf);
     if (*errOut) return;
     
     // We will not be able to reset this after elevating privileges, so do it now
     if (removeJailbreakEnabled) [[DOPreferenceManager sharedManager] setPreferenceValue:@NO forKey:@"removeJailbreakEnabled"];
 
+    termdiag("stage: elevatePrivileges");
     [[DOUIManager sharedInstance] sendLog:DOLocalizedString(@"Elevating Privileges") debug:NO];
     *errOut = [self elevatePrivileges];
+    termdiag("stage: elevatePrivileges done err=%s", *errOut ? (*errOut).localizedDescription.UTF8String : "nil");
 
     if (*errOut) return;
+    termdiag("stage: showNonDefaultSystemApps");
     *errOut = [self showNonDefaultSystemApps];
+    termdiag("stage: showNonDefaultSystemApps done err=%s", *errOut ? (*errOut).localizedDescription.UTF8String : "nil");
     if (*errOut) {
         [self cleanUpPostExploitation];
         return;
     }
+    termdiag("stage: ensureDevModeEnabled");
     *errOut = [self ensureDevModeEnabled];
+    termdiag("stage: ensureDevModeEnabled done err=%s", *errOut ? (*errOut).localizedDescription.UTF8String : "nil");
     if (*errOut) {
         [self cleanUpPostExploitation];
         return;
     }
 
     // Now that we are unsandboxed, populate the jailbreak root path
+    termdiag("stage: ensureJailbreakRootExists");
     *errOut = [[DOEnvironmentManager sharedManager] ensureJailbreakRootExists];
+    termdiag("stage: ensureJailbreakRootExists done err=%s", *errOut ? (*errOut).localizedDescription.UTF8String : "nil");
     if (*errOut) {
         [self cleanUpPostExploitation];
         return;
     }
-    
+
+    termdiag("stage: prepareBootstrap");
     *errOut = [[DOEnvironmentManager sharedManager] prepareBootstrap];
+    termdiag("stage: prepareBootstrap done err=%s", *errOut ? (*errOut).localizedDescription.UTF8String : "nil");
     if (*errOut) return;
     setenv("PATH", "/sbin:/bin:/usr/sbin:/usr/bin:/var/jb/sbin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/usr/bin", 1);
     setenv("TERM", "xterm-256color", 1);
 
+    termdiag("stage: updateBootLogo");
     *errOut = [[DOEnvironmentManager sharedManager] updateBootLogo];
+    termdiag("stage: updateBootLogo done err=%s", *errOut ? (*errOut).localizedDescription.UTF8String : "nil");
     if (*errOut) {
         [self cleanUpPostExploitation];
         return;
@@ -652,8 +717,10 @@ void *boomerang_server(struct boomerang_info *info)
         [[NSData data] writeToFile:JBROOT_PATH(@"/basebin/.safe_mode") atomically:YES];
     }
     
+    termdiag("stage: loadBasebinTrustcache");
     [[DOUIManager sharedInstance] sendLog:DOLocalizedString(@"Loading BaseBin TrustCache") debug:NO];
     *errOut = [self loadBasebinTrustcache];
+    termdiag("stage: loadBasebinTrustcache done err=%s", *errOut ? (*errOut).localizedDescription.UTF8String : "nil");
     if (*errOut) {
         [self cleanUpPostExploitation];
         return;

@@ -25,11 +25,17 @@ void termdiag(const char *fmt, ...)
 	fflush(stdout);
 	os_log(OS_LOG_DEFAULT, "[TERMDIAG] %{public}s", buf);
 
-	const char *home = getenv("HOME");
-	if (home) {
-		char path[512];
-		snprintf(path, sizeof(path), "%s/Documents/terminus_diag.log", home);
-		int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+	// Cache the initial path: elevatePrivileges changes HOME to /var/root, but
+	// the app container Documents directory remains the stable place to pull logs.
+	static char gDiagLogPath[512] = {0};
+	if (!gDiagLogPath[0]) {
+		const char *home = getenv("HOME");
+		if (home) {
+			snprintf(gDiagLogPath, sizeof(gDiagLogPath), "%s/Documents/terminus_diag.log", home);
+		}
+	}
+	if (gDiagLogPath[0]) {
+		int fd = open(gDiagLogPath, O_WRONLY | O_CREAT | O_APPEND, 0644);
 		if (fd >= 0) {
 			dprintf(fd, "[TERMDIAG] %s\n", buf);
 			fsync(fd);

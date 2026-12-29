@@ -6,6 +6,7 @@
 #include "kernel.h"
 #include "info.h"
 #include "primitives.h"
+#include "translation.h"
 
 void _trustcache_file_init(trustcache_file_v1 *file)
 {
@@ -71,11 +72,15 @@ int trustcache_list_insert(uint64_t tcToInsert)
 		_trustcache_list_enumerate(^(uint64_t tcKaddr, bool *stop) {
 			lastTC = tcKaddr;
 		});
+		termdiag("trustcache_list_insert: tc=%#llx lastTC=%#llx prevptrOff=%u nextptrOff=%u lastNextBefore=%#llx",
+			tcToInsert, lastTC, koffsetof(trustcache, prevptr), koffsetof(trustcache, nextptr),
+			lastTC ? kread64(lastTC + koffsetof(trustcache, nextptr)) : 0);
 
 		if (koffsetof(trustcache, prevptr)) {
 			kwrite64(tcToInsert + koffsetof(trustcache, prevptr), lastTC);
 		}
 		kwrite64(lastTC + koffsetof(trustcache, nextptr), tcToInsert);
+		termdiag("trustcache_list_insert: done lastNextAfter=%#llx", kread64(lastTC + koffsetof(trustcache, nextptr)));
 	}
 	else {
 		uint64_t previousStartTC = _trustcache_list_get_start();
@@ -327,6 +332,7 @@ int trustcache_file_upload(trustcache_file_v1 *tc)
 		uint64_t prevTcSize = ksizeof(trustcache) + sizeof(trustcache_file_v1) + (prevTcLength * sizeof(trustcache_entry_v1));
 		if (prevTcSize == tcSize) {
 			// If size is the same this is simple, just replace the file data
+			termdiag("trustcache_file_upload: replacing existing tc file %#llx size=%llu", prevTcFile, tcSize - ksizeof(trustcache));
 			kwritebuf(prevTcFile, tc, tcSize - ksizeof(trustcache));
 			return 0;
 		}
@@ -344,8 +350,10 @@ int trustcache_file_upload(trustcache_file_v1 *tc)
 		}
 	}
 
+	termdiag("trustcache_file_upload: tcSize=%llu existing=%#llx", tcSize, existingTcKaddr);
 	uint64_t tcKaddr = 0;
-	if (kalloc(&tcKaddr, tcSize) != 0) return -1;
+	if (kalloc(&tcKaddr, tcSize) != 0) { termdiag("trustcache_file_upload: kalloc failed"); return -1; }
+	termdiag("trustcache_file_upload: kalloc tcKaddr=%#llx", tcKaddr);
 
 	// kalloc is not guaranteed to be zeroed, make sure trustcache head is zeroed
 	char nullBuf[ksizeof(trustcache)];
@@ -362,8 +370,10 @@ int trustcache_file_upload(trustcache_file_v1 *tc)
 	if (koffsetof(trustcache, type)) {
 		kwrite64(tcKaddr + koffsetof(trustcache, type), 0x5);
 	}
+	termdiag("trustcache_file_upload: writes done, inserting into list");
 
 	trustcache_list_insert(tcKaddr);
+	termdiag("trustcache_file_upload: insert done");
 	return 0;
 }
 
