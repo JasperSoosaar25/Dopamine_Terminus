@@ -3,6 +3,7 @@
 #include "primitives.h"
 #include "info.h"
 #include "util.h"
+#include "translation.h"
 #include "codesign.h"
 #include <dispatch/dispatch.h>
 #include <stdatomic.h>
@@ -126,13 +127,21 @@ struct papt_range_compressed {
 
 uint64_t pa_to_sptm_root_frame(uint64_t user_root_pt)
 {
-	unsigned int idx = kread32(ksymbol_sptm(n_papt_ranges_compressed));
+	uint64_t symN = ksymbol_sptm(n_papt_ranges_compressed);
+	uint64_t symR = ksymbol_sptm(papt_ranges_compressed);
+	unsigned int idx = kread32(symN);
+	termdiag("pa_to_sptm_root_frame user_root_pt=%#llx symN=%#llx symR=%#llx idx=%u", user_root_pt, symN, symR, idx);
 	if ( idx )
 	{
 		struct papt_range_compressed papt_ranges_compressed_l[idx];
-		kreadbuf(ksymbol_sptm(papt_ranges_compressed), papt_ranges_compressed_l, sizeof(papt_ranges_compressed_l));
+		kreadbuf(symR, papt_ranges_compressed_l, sizeof(papt_ranges_compressed_l));
 
 		struct papt_range_compressed *curRange = papt_ranges_compressed_l;
+		for (unsigned int i = 0; i < idx; i++) {
+			termdiag("papt_compressed[%u] start=%#llx base=%#llx pages=%u span=%#llx", i,
+				papt_ranges_compressed_l[i].startAddr, papt_ranges_compressed_l[i].baseAddr,
+				papt_ranges_compressed_l[i].numPages, ((uint64_t)papt_ranges_compressed_l[i].numPages) << 14);
+		}
 		while ( user_root_pt < curRange->startAddr
 				|| curRange->startAddr + ((uint64_t)curRange->numPages << 14) <= user_root_pt )
 		{
@@ -146,12 +155,15 @@ uint64_t pa_to_sptm_root_frame(uint64_t user_root_pt)
 		if (curRange) {
 			uint64_t surt = user_root_pt - curRange->startAddr + curRange->baseAddr;
 			if (__builtin_available(iOS 27.0, *)) {
-				return (surt & 0xFFFFFFFFFFFFC000LL | (sizeof(struct papt_range_compressed) * ((user_root_pt >> 10) & 0xF)) | 0x3C00);
+				uint64_t res = (surt & 0xFFFFFFFFFFFFC000LL | (sizeof(struct papt_range_compressed) * ((user_root_pt >> 10) & 0xF)) | 0x3C00);
+				termdiag("pa_to_sptm_root_frame match start=%#llx base=%#llx surt=%#llx -> %#llx", curRange->startAddr, curRange->baseAddr, surt, res);
+				return res;
 			}
 			else {
 				return (surt + 0x40);
 			}
 		}
+		termdiag("pa_to_sptm_root_frame no range matched");
 	}
 
 	return 0;
@@ -159,9 +171,16 @@ uint64_t pa_to_sptm_root_frame(uint64_t user_root_pt)
 
 uint64_t pa_to_sptm_frame(uint64_t pa)
 {
-	uint64_t candidate = kread64(ksymbol(libsptm_frame_table)) + (pa_index(pa) * 16);
+	static int logCount = 0;
+	uint64_t frameTable = kread64(ksymbol(libsptm_frame_table));
+	uint64_t paIdx = pa_index(pa);
+	uint64_t candidate = frameTable + (paIdx * 16);
 	if (__builtin_available(iOS 19.0, *)) {
 		uint8_t type = kread8(candidate + koffsetof(sptm_frame, type));
+		if (logCount++ < 60) {
+			termdiag("pa_to_sptm_frame pa=%#llx frameTable=%#llx paIdx=%llu candidate=%#llx type=%u first16=%#llx",
+				pa, frameTable, paIdx, candidate, type, kread64(candidate));
+		}
 		// root frames (type 41 on >= 27.0, type 40 on 26.4-26.5, type 17 and 38 on 26.0-26.3.1) need specialized logic
 
 		// If this changes, the change is visible inside acquire_user_root_pt and it's callers:

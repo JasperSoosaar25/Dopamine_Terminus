@@ -22,7 +22,39 @@
 #include <sys/mount.h>
 #include <stdatomic.h>
 #include <errno.h>
+#include <unistd.h>
 extern char **environ;
+
+static void termdiag_walk_va(const char *tag, uint64_t va)
+{
+	uint64_t ttep = kconstant(cpuTTEP);
+	if (!ttep) {
+		termdiag("%s walk va=%#llx cpuTTEP=0", tag, va);
+		return;
+	}
+	bool physical = !(ttep & 0xf000000000000000ULL);
+	uint64_t cur = ttep;
+	for (uint64_t lvl = 1; lvl <= 3; lvl++) {
+		if (!arm_tt_level[lvl].indexMask) {
+			termdiag("%s walk va=%#llx lvl=%llu levelNotInit", tag, va, lvl);
+			break;
+		}
+		uint64_t idx = (va & arm_tt_level[lvl].indexMask) >> arm_tt_level[lvl].shift;
+		uint64_t ea = cur + idx * 8;
+		uint64_t e = physical ? physread64(ea) : kread64(ea);
+		termdiag("%s walk va=%#llx lvl=%llu phys=%d ea=%#llx idx=%llu entry=%#llx", tag, va, lvl, physical, ea, idx, e);
+		if (!(e & 1)) break;
+		if (lvl <= 2 && (e & 2) == 0) break; // block mapping leaf
+		if (lvl == 3) break; // page mapping leaf
+		cur = e & ARM_TTE_TABLE_MASK;
+		if (!physical) {
+			uint64_t nxt = phystokv(cur);
+			termdiag("%s walk va=%#llx lvl=%llu tablePA=%#llx -> tableVA=%#llx", tag, va, lvl, cur, nxt);
+			cur = nxt;
+			if (!cur) break;
+		}
+	}
+}
 
 #define FAKE_PHYSPAGE_TO_MAP 0x13370000
 
@@ -161,13 +193,21 @@ uint64_t task_get_ipc_port_kobject(uint64_t task, mach_port_t port)
 
 uint32_t sptm_frame_get_refcnt_off(uint64_t frame)
 {
+	static int logCount = 0;
 	uint8_t typeIdx = kread8(frame + koffsetof(sptm_frame, type));
 	uint32_t refcnt_off = 0;
 
 	if (ksymbol(libsptm_frame_type_params)) {
-		uint64_t typeDescriptor = kread64(ksymbol(libsptm_frame_type_params)) + (ksizeof(sptm_frame_type_descriptor) * typeIdx);
+		uint64_t paramsRaw = kread64(ksymbol(libsptm_frame_type_params));
+		uint64_t descSize = ksizeof(sptm_frame_type_descriptor);
+		uint64_t typeDescriptor = paramsRaw + (descSize * typeIdx);
 		uint8_t type = kread8(typeDescriptor + koffsetof(sptm_frame_type_descriptor, type));
-		
+		if (logCount++ < 60) {
+			termdiag("refcnt_off frame=%#llx typeIdx=%u paramsRaw=%#llx descSize=%llu desc=%#llx dtype=%u nested=%u mapping=%u",
+				frame, typeIdx, paramsRaw, descSize, typeDescriptor, type,
+				kread16(frame + koffsetof(sptm_frame, nested_refcnt)),
+				kread16(frame + koffsetof(sptm_frame, mapping_refcnt)));
+		}
 		if (type == 1) {
 			refcnt_off = koffsetof(sptm_frame, nested_refcnt);
 		}
@@ -196,10 +236,15 @@ uint32_t sptm_frame_get_refcnt_off(uint64_t frame)
 uint16_t pagetable_get_refcnt(uint64_t pt_pa)
 {
 	if (ksymbol(libsptm_frame_table)) {
+		static int logCount = 0;
 		uint64_t sptmFrame = pa_to_sptm_frame(pt_pa);
 		uint64_t refcntOff = sptm_frame_get_refcnt_off(sptmFrame);
 		if (!refcntOff) return 0;
-		return kread16(sptmFrame + refcntOff);
+		uint16_t rc = kread16(sptmFrame + refcntOff);
+		if (logCount++ < 60) {
+			termdiag("pagetable_get_refcnt pt_pa=%#llx frame=%#llx off=%u refcnt=%u", pt_pa, sptmFrame, (unsigned)refcntOff, rc);
+		}
+		return rc;
 	}
 	else {
 		uint64_t pvh = pai_to_pvh(pa_index(pt_pa));
@@ -215,7 +260,18 @@ void pagetable_set_refcnt(uint64_t pt_pa, uint16_t refcnt)
 		uint64_t sptmFrame = pa_to_sptm_frame(pt_pa);
 		uint64_t refcntOff = sptm_frame_get_refcnt_off(sptmFrame);
 		if (!refcntOff) return;
-		physwrite16(kvtophys(sptmFrame + refcntOff), refcnt);
+		uint64_t va = sptmFrame + refcntOff;
+		errno = 0;
+		uint64_t pa = kvtophys(va);
+		int vtophysErrno = errno;
+		uint64_t rt = pa ? phystokv(pa) : 0;
+		termdiag("pagetable_set_refcnt pt_pa=%#llx frame=%#llx off=%u newrefcnt=%u va=%#llx kvtophys=%#llx errno=%d phystokv=%#llx match=%d read16=%u",
+			pt_pa, sptmFrame, (unsigned)refcntOff, refcnt, va, pa, vtophysErrno, rt, (rt == va), kread16(va));
+		termdiag_walk_va("orig", va);
+		if (rt && rt != va) termdiag_walk_va("rt", rt);
+		usleep(250000);
+		physwrite16(pa, refcnt);
+		termdiag("pagetable_set_refcnt write returned pt_pa=%#llx pa=%#llx", pt_pa, pa);
 	}
 	else {
 		uint64_t pvh = pai_to_pvh(pa_index(pt_pa));
@@ -236,6 +292,9 @@ void pagetable_modify_refcount(uint64_t pt_pa, int32_t delta)
 		uint64_t refcntOff = sptm_frame_get_refcnt_off(sptmFrame);
 		if (!refcntOff) return;
 		refcntPtr = kvtophys(sptmFrame + refcntOff);
+		termdiag("pagetable_modify_refcount pt_pa=%#llx frame=%#llx off=%u delta=%d va=%#llx pa=%#llx rt=%#llx",
+			pt_pa, sptmFrame, (unsigned)refcntOff, delta, sptmFrame + refcntOff, refcntPtr,
+			refcntPtr ? phystokv(refcntPtr) : 0);
 	}
 	else {
 		uint64_t pvh = pai_to_pvh(pa_index(pt_pa));
@@ -286,7 +345,11 @@ void pagetable_set_level(uint64_t pt_pa, uint8_t level)
 {
 	if (ksymbol(libsptm_frame_table)) {
 		uint64_t sptmFrame = pa_to_sptm_frame(pt_pa);
-		physwrite8(kvtophys(sptmFrame + koffsetof(sptm_frame, level)), level);
+		uint64_t va = sptmFrame + koffsetof(sptm_frame, level);
+		uint64_t pa = kvtophys(va);
+		termdiag("pagetable_set_level pt_pa=%#llx frame=%#llx level=%u va=%#llx pa=%#llx rt=%#llx",
+			pt_pa, sptmFrame, level, va, pa, pa ? phystokv(pa) : 0);
+		physwrite8(pa, level);
 	}
 }
 

@@ -4,31 +4,99 @@
 #include "info.h"
 #include <errno.h>
 #include <stdio.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <string.h>
+#include <os/log.h>
 
 struct tt_level arm_tt_level[4];
 
+void termdiag(const char *fmt, ...)
+{
+	char buf[1200];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+
+	printf("[TERMDIAG] %s\n", buf);
+	fflush(stdout);
+	os_log(OS_LOG_DEFAULT, "[TERMDIAG] %{public}s", buf);
+
+	const char *home = getenv("HOME");
+	if (home) {
+		char path[512];
+		snprintf(path, sizeof(path), "%s/Documents/terminus_diag.log", home);
+		int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+		if (fd >= 0) {
+			dprintf(fd, "[TERMDIAG] %s\n", buf);
+			fsync(fd);
+			close(fd);
+		}
+	}
+}
+
 // Address translation physical <-> virtual
+
+#define TERM_PAPT_MAX 64
+struct sptm_papt_entry {
+	uint64_t paddr_start;
+	uint64_t papt_start;
+	uint64_t num_mappings;
+};
 
 uint64_t sptm_phystokv(uint64_t pa)
 {
-	uint64_t papt_table = kread_ptr(ksymbol(libsptm_papt_ranges));
-	uint64_t papt_table_n = kread32(kread64(ksymbol(libsptm_n_papt_ranges)));
+	static int logCount = 0;
 
-	struct sptm_papt_entry {
-		uint64_t paddr_start;
-		uint64_t papt_start;
-		uint64_t num_mappings;
-	} sptm_papt_table[papt_table_n];
+	uint64_t symRanges = ksymbol(libsptm_papt_ranges);
+	uint64_t symN = ksymbol(libsptm_n_papt_ranges);
+	uint64_t rawRanges = symRanges ? kread64(symRanges) : 0;
+	uint64_t papt_table = symRanges ? kread_ptr(symRanges) : 0;
+	uint64_t rawN = symN ? kread64(symN) : 0;
+	uint64_t normN = symN ? kread_ptr(symN) : 0;
+	uint64_t papt_table_n = rawN ? kread32(rawN) : 0;
+	uint64_t papt_table_n_norm = normN ? kread32(normN) : 0;
 
-	kreadbuf(papt_table, &sptm_papt_table[0], sizeof(sptm_papt_table));
+	if (papt_table_n == 0 || papt_table_n > TERM_PAPT_MAX) {
+		if (logCount < 20) {
+			termdiag("sptm_phystokv BAD COUNT pa=%#llx symRanges=%#llx rawRanges=%#llx normRanges=%#llx symN=%#llx rawN=%#llx normN=%#llx count=%llu countNorm=%llu",
+				pa, symRanges, rawRanges, papt_table, symN, rawN, normN, papt_table_n, papt_table_n_norm);
+			logCount++;
+		}
+		return 0;
+	}
+
+	struct sptm_papt_entry sptm_papt_table[TERM_PAPT_MAX];
+	memset(sptm_papt_table, 0, sizeof(sptm_papt_table));
+	if (papt_table) {
+		kreadbuf(papt_table, &sptm_papt_table[0], papt_table_n * sizeof(struct sptm_papt_entry));
+	}
 
 	for (uint64_t i = 0; i < papt_table_n; i++) {
 		struct sptm_papt_entry *curEntry = &sptm_papt_table[i];
 
 		uint64_t len = curEntry->num_mappings * vm_real_kernel_page_size;
 		if ((pa >= curEntry->paddr_start) && (pa < (curEntry->paddr_start + len))) {
-			return pa - curEntry->paddr_start + curEntry->papt_start;
+			uint64_t res = pa - curEntry->paddr_start + curEntry->papt_start;
+			if (logCount++ < 60) {
+				termdiag("sptm_phystokv HIT pa=%#llx idx=%llu table=%#llx(raw=%#llx) n=%llu entry={pa=%#llx va=%#llx mappings=%llu len=%#llx} -> %#llx",
+					pa, i, papt_table, rawRanges, papt_table_n,
+					curEntry->paddr_start, curEntry->papt_start, curEntry->num_mappings, len, res);
+			}
+			return res;
 		}
+	}
+
+	if (logCount++ < 60) {
+		termdiag("sptm_phystokv MISS pa=%#llx idx=table=%#llx n=%llu e0={%#llx,%#llx,%llu} e1={%#llx,%#llx,%llu}",
+			pa, papt_table, papt_table_n,
+			sptm_papt_table[0].paddr_start, sptm_papt_table[0].papt_start, sptm_papt_table[0].num_mappings,
+			papt_table_n > 1 ? sptm_papt_table[1].paddr_start : 0,
+			papt_table_n > 1 ? sptm_papt_table[1].papt_start : 0,
+			papt_table_n > 1 ? sptm_papt_table[1].num_mappings : 0);
 	}
 
 	return 0;
@@ -206,4 +274,108 @@ void libjailbreak_translation_init(void)
 
 	gPrimitives.phystokv = phystokv;
 	gPrimitives.vtophys  = vtophys;
+
+	// ---- Terminus A15 diagnostic dump ----
+	uint64_t slide = kconstant(slide);
+	uint64_t symPaptRanges = ksymbol(libsptm_papt_ranges);
+	uint64_t symNPaptRanges = ksymbol(libsptm_n_papt_ranges);
+	uint64_t symPtovTable = ksymbol(ptov_table);
+	uint64_t symFrameTable = ksymbol(libsptm_frame_table);
+	uint64_t symFrameTypeParams = ksymbol(libsptm_frame_type_params);
+	uint64_t symSPTMArgs = ksymbol(SPTMArgs);
+	uint64_t symVmFirstPhys = ksymbol(vm_first_phys);
+	uint64_t symCpuTtep = ksymbol(cpu_ttep);
+	uint64_t symNCompressed = ksymbol_sptm(n_papt_ranges_compressed);
+	uint64_t symCompressed = ksymbol_sptm(papt_ranges_compressed);
+
+	termdiag("translation_init page_size=%#llx", (unsigned long long)vm_real_kernel_page_size);
+	termdiag("consts slide=%#llx staticBase=%#llx base=%#llx sptmSlide=%#llx sptmBase=%#llx staticSptmBase=%#llx txmSlide=%#llx txmBase=%#llx staticTxmBase=%#llx",
+		slide, kconstant(staticBase), kconstant(base), kconstant(sptmSlide), kconstant(sptmBase), kconstant(staticSptmBase),
+		kconstant(txmSlide), kconstant(txmBase), kconstant(staticTxmBase));
+	termdiag("bootconst virtBase=%#llx physBase=%#llx physSize=%#llx cpuTTEP=%#llx pointer_mask=%#llx T1SZ_BOOT=%llu smrBase=%#llx L1Mask=%#llx PVH_HIGH=%#llx TFRO=%#llx",
+		kconstant(virtBase), kconstant(physBase), kconstant(physSize), kconstant(cpuTTEP), kconstant(pointer_mask),
+		(unsigned long long)kconstant(T1SZ_BOOT), kconstant(smrBase), kconstant(ARM_TT_L1_INDEX_MASK),
+		kconstant(PVH_HIGH_FLAGS), kconstant(TFRO_HARDENED));
+	termdiag("syms ptov_table=%#llx libsptm_papt_ranges=%#llx libsptm_n_papt_ranges=%#llx frame_table=%#llx frame_type_params=%#llx SPTMArgs=%#llx vm_first_phys=%#llx cpu_ttep=%#llx",
+		symPtovTable, symPaptRanges, symNPaptRanges, symFrameTable, symFrameTypeParams, symSPTMArgs, symVmFirstPhys, symCpuTtep);
+	termdiag("sptm_syms n_papt_ranges_compressed=%#llx papt_ranges_compressed=%#llx", symNCompressed, symCompressed);
+	termdiag("offsets sptm_frame.type=%u level=%u nested_refcnt=%u mapping_refcnt=%u desc.type=%u desc.struct_size=%u",
+		koffsetof(sptm_frame, type), koffsetof(sptm_frame, level), koffsetof(sptm_frame, nested_refcnt), koffsetof(sptm_frame, mapping_refcnt),
+		koffsetof(sptm_frame_type_descriptor, type), ksizeof(sptm_frame_type_descriptor));
+
+	if (symPtovTable) {
+		uint64_t v = kread64(symPtovTable);
+		termdiag("ptov_table(non-SPTM) sym=%#llx first qword=%#llx", symPtovTable, v);
+	}
+	if (symPaptRanges) {
+		uint64_t rawRanges = kread64(symPaptRanges);
+		uint64_t normRanges = kread_ptr(symPaptRanges);
+		termdiag("papt global sym=%#llx raw=%#llx norm=%#llx", symPaptRanges, rawRanges, normRanges);
+		uint64_t abs528 = 0xfffffff007c63528ULL + slide;
+		termdiag("known ptov globals enabled=%#llx byte=%u countPtr=%#llx tableRaw=%#llx tableNorm=%#llx",
+			abs528, kread8(abs528), kread64(abs528 + 8), kread64(abs528 + 0x10), kread_ptr(abs528 + 0x10));
+	}
+	if (symNPaptRanges) {
+		uint64_t rawN = kread64(symNPaptRanges);
+		uint64_t normN = kread_ptr(symNPaptRanges);
+		termdiag("npapt global sym=%#llx raw=%#llx norm=%#llx countRawPtr=%u countNormPtr=%u",
+			symNPaptRanges, rawN, normN, rawN ? kread32(rawN) : 0, normN ? kread32(normN) : 0);
+
+		uint64_t rawRanges = symPaptRanges ? kread64(symPaptRanges) : 0;
+		uint64_t normRanges = symPaptRanges ? kread_ptr(symPaptRanges) : 0;
+		uint64_t cnt = rawN ? kread32(rawN) : 0;
+		uint64_t tbl = normRanges ? normRanges : rawRanges;
+		if (tbl && cnt > 0 && cnt <= TERM_PAPT_MAX) {
+			struct sptm_papt_entry entries[TERM_PAPT_MAX];
+			memset(entries, 0, sizeof(entries));
+			kreadbuf(tbl, entries, cnt * sizeof(struct sptm_papt_entry));
+			uint64_t show = cnt < 16 ? cnt : 16;
+			for (uint64_t i = 0; i < show; i++) {
+				termdiag("papt[%llu] pa=%#llx va=%#llx mappings=%llu span=%#llx",
+					i, entries[i].paddr_start, entries[i].papt_start, entries[i].num_mappings,
+					entries[i].num_mappings * vm_real_kernel_page_size);
+			}
+		} else {
+			termdiag("papt entries not dumped: tbl=%#llx cnt=%llu", tbl, cnt);
+		}
+	}
+	if (symFrameTable) {
+		uint64_t ft = kread64(symFrameTable);
+		termdiag("frame_table sym=%#llx raw=%#llx norm=%#llx", symFrameTable, ft, kread_ptr(symFrameTable));
+	}
+	if (symFrameTypeParams) {
+		uint64_t tp = kread64(symFrameTypeParams);
+		termdiag("frame_type_params sym=%#llx raw=%#llx norm=%#llx", symFrameTypeParams, tp, kread_ptr(symFrameTypeParams));
+		if (tp) {
+			uint64_t descSize = ksizeof(sptm_frame_type_descriptor);
+			termdiag("frame_type_params stride=%llu typeOff=%u", descSize, koffsetof(sptm_frame_type_descriptor, type));
+			for (uint32_t i = 0; i < 8 && descSize > 0 && descSize < 0x100; i++) {
+				uint64_t desc = tp + descSize * i;
+				uint32_t raw = kread32(desc);
+				uint8_t dtype = kread8(desc + koffsetof(sptm_frame_type_descriptor, type));
+				uint8_t next = kread8(desc + 2);
+				termdiag("frame_type_desc[%u] addr=%#llx raw32=%#x typeByte=%u byte2=%u", i, desc, raw, dtype, next);
+			}
+		}
+	}
+	if (symVmFirstPhys) {
+		termdiag("vm_first_phys sym=%#llx val=%#llx", symVmFirstPhys, kread64(symVmFirstPhys));
+	}
+	if (symSPTMArgs) {
+		uint64_t args = kread64(symSPTMArgs);
+		uint64_t dbg = args ? kread64(args + 0x60) : 0;
+		uint64_t sbase = dbg ? kread64(dbg + 0x10) : 0;
+		uint64_t tbase = dbg ? kread64(dbg + 0x20) : 0;
+		termdiag("SPTMArgs sym=%#llx args=%#llx debugHeader=%#llx sptmBase=%#llx txmBase=%#llx", symSPTMArgs, args, dbg, sbase, tbase);
+	}
+	if (symNCompressed) {
+		termdiag("n_papt_ranges_compressed sym=%#llx val=%u", symNCompressed, kread32(symNCompressed));
+	}
+	if (symFrameTable && symFrameTypeParams) {
+		uint64_t ttep = kconstant(cpuTTEP);
+		bool phys = !(ttep & 0xf000000000000000ULL);
+		termdiag("cpuTTEP=%#llx treatAsPhysical=%d", ttep, phys);
+	}
+	termdiag("kcall usesPACBypass=%llu is_kcall_available=%d", jbinfo(usesPACBypass), is_kcall_available());
+	termdiag("diag_file=%s/Documents/terminus_diag.log", getenv("HOME") ? getenv("HOME") : "(nohome)");
 }

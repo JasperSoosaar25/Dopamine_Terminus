@@ -86,9 +86,13 @@ int _physreadbuf_virt(uint64_t physaddr, void* output, size_t size)
 
 int _physwritebuf_virt(uint64_t physaddr, const void* input, size_t size)
 {
+	static int logCount = 0;
 	__block int pr = 0;
 	enumerate_pages(physaddr, size, vm_real_kernel_page_size, ^bool(uint64_t curPhys, size_t curSize){
 		uint64_t curKaddr = phystokv(curPhys);
+		if (logCount++ < 50) {
+			termdiag("physwrite_virt pa=%#llx size=%zu -> va=%#llx kwritebuf=%p", curPhys, curSize, curKaddr, (void *)gPrimitives.kwritebuf);
+		}
 		if (curKaddr == 0 && errno != 0) {
 			pr = errno;
 			return false;
