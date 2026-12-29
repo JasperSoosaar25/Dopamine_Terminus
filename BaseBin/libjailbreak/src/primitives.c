@@ -207,6 +207,10 @@ static void *papt_helper_main(void *arg)
 			pthread_cond_wait(&gPaptReqCond, &gPaptStateMutex);
 		}
 		gPaptReqPending = 0;
+		// Copy the request now, while the pmap +0x73 flag is still set and
+		// any preemption restores PPERM=0xb. No syscalls here: they would hit
+		// copyio's post-copy PPERM reset while the flag is still set.
+		PaptRequest reqCopy = gPaptReq;
 		// The wake context switch restored PPERM=0xb from [thread+0x1d8]
 		// because pmap +0x73 bit0 was set. Signal the dispatcher and spin in
 		// userland (no syscalls) while it clears that bit, so copyio will
@@ -215,7 +219,6 @@ static void *papt_helper_main(void *arg)
 		while (__atomic_load_n(&gPaptHelperStage, __ATOMIC_ACQUIRE) != 2) {
 			__asm__ volatile("yield" ::: "memory");
 		}
-		PaptRequest reqCopy = gPaptReq;
 
 		// Keep gPaptStateMutex held across the store: unlocking it is an
 		// extra libc path before the alias write. The dispatcher does not
@@ -245,7 +248,7 @@ static void *papt_helper_main(void *arg)
 			gPaptReq.chunks[i].result = reqCopy.chunks[i].result;
 		}
 		gPaptReq.result = pr;
-		gPaptReqDone = 1;
+		__atomic_store_n(&gPaptReqDone, 1, __ATOMIC_RELEASE);
 		pthread_cond_broadcast(&gPaptDoneCond);
 		// Top of loop re-checks gPaptReqPending with the mutex still held;
 		// pthread_cond_wait releases it for the dispatcher to collect results.
@@ -350,27 +353,33 @@ static int papt_dispatch_chunks(PaptRequest *req)
 	pthread_mutex_unlock(&gPaptStateMutex);
 
 	// Wait for the helper's wake context switch to restore PPERM=0xb from
-	// [thread+0x1d8] (pmap +0x73 bit0 is still set during this wait). Then
-	// clear that bit directly and release the helper immediately, keeping the
-	// flag=0 window as short as possible. No verify/logging here: the helper is
-	// spinning with PPERM=0xb and any preemption after the clear could restore
-	// another thread's PPERM on that CPU.
+	// [thread+0x1d8] (pmap +0x73 bit0 is still set during this wait). Busy-wait
+	// without syscalls so this thread keeps its CPU and the woken helper is
+	// scheduled on a different core. While the flag stays 1, any preemption of
+	// the helper harmlessly saves/restores PPERM=0xb.
 	int stage1 = 0;
 	int cf = -1;
 	if (gPaptPmapFlagAddr) {
-		for (int i = 0; i < 200000; i++) {
+		for (int i = 0; i < 500000000; i++) {
 			if (__atomic_load_n(&gPaptHelperStage, __ATOMIC_ACQUIRE) == 1) {
 				stage1 = 1;
 				break;
 			}
-			usleep(50);
+			__asm__ volatile("yield" ::: "memory");
 		}
 		if (!stage1) {
 			termdiag("papt_dispatch: stage1 timeout stage=%d", gPaptHelperStage);
 		}
+		// Clear the pmap +0x73 bit0 using the no-logging raw carrier store.
+		// krw_kwritebuf's termdiag calls take milliseconds per line, which left
+		// the helper spinning long enough to be preempted after the flag cleared.
 		for (int i = 0; i < 4; i++) {
 			uint64_t off = gPaptPmapFlagOff;
-			cf = papt_write_virtual_direct(gPaptPmapFlagAddr, &off, 8);
+			if (gPrimitives.papt_raw_store) {
+				cf = gPrimitives.papt_raw_store(gPaptPmapFlagAddr, &off, 8);
+			} else {
+				cf = papt_write_virtual_direct(gPaptPmapFlagAddr, &off, 8);
+			}
 			if (cf == 0) break;
 			usleep(50);
 		}
@@ -378,10 +387,13 @@ static int papt_dispatch_chunks(PaptRequest *req)
 			termdiag("papt_dispatch: pmap flag clear failed cf=%d", cf);
 		}
 	}
+	// Release the helper immediately. From here the flag=0 window must be
+	// short and syscall-free on this thread until the helper's first alias
+	// write lands; do not usleep or log before the helper finishes.
 	__atomic_store_n(&gPaptHelperStage, 2, __ATOMIC_RELEASE);
-	// Give the helper a uncontended path to unlock the state mutex and start
-	// its socket syscalls without our lock acquisition forcing a slow path.
-	usleep(100);
+	while (!__atomic_load_n(&gPaptReqDone, __ATOMIC_ACQUIRE)) {
+		__asm__ volatile("yield" ::: "memory");
+	}
 
 	pthread_mutex_lock(&gPaptStateMutex);
 	while (!gPaptReqDone) {
