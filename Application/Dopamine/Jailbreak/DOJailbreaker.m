@@ -275,12 +275,15 @@ typedef NS_ENUM(NSInteger, JBErrorCode) {
 
 - (NSError *)elevatePrivileges
 {
+    termdiag("elevatePrivileges: ENTER");
     uint64_t proc = proc_self();
     uint64_t ucred = proc_ucred(proc);
     termdiag("elevatePrivileges: proc=%#llx ucred=%#llx proc_ro=%#llx svuidOff=%u uidOff=%u labelOff=%u csflagsOff=%u",
         proc, ucred, kread_ptr(proc + koffsetof(proc, proc_ro)),
         koffsetof(proc, svuid), koffsetof(ucred, uid), koffsetof(ucred, label),
         koffsetof(proc_ro, csflags));
+    termdiag("elevatePrivileges: proc svuid addr=%#llx ucred svuid addr=%#llx",
+        proc + koffsetof(proc, svuid), ucred + koffsetof(ucred, svuid));
 
     // Get uid 0
     termdiag("elevatePrivileges: writing proc svuid (direct proc)");

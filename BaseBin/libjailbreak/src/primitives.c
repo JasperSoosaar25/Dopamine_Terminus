@@ -32,12 +32,24 @@ static int _kwritebuf_papt(uint64_t kaddr, const void *input, size_t size)
 {
 	static int logCount = 0;
 	__block int pr = 0;
+	termdiag("papt_write: begin kaddr=%#llx size=%zu kwrite=%p vtophys=%p phystokv=%p",
+		kaddr, size, (void *)gPrimitives.kwritebuf,
+		(void *)gPrimitives.vtophys, (void *)gPrimitives.phystokv);
 	enumerate_pages(kaddr, size, vm_real_kernel_page_size, ^bool(uint64_t curKaddr, size_t curSize){
+		bool logThis = (logCount < 200);
+		int index = logCount + 1;
+		if (logThis) logCount++;
+		errno = 0;
 		uint64_t pa = kvtophys(curKaddr);
+		int walkErrno = errno;
 		uint64_t alias = pa ? phystokv(pa) : 0;
-		if (logCount++ < 200) {
-			termdiag("papt_write #%d va=%#llx size=%zu pa=%#llx alias=%#llx direct_kwrite=%p",
-				logCount, curKaddr, curSize, pa, alias, (void *)gPrimitives.kwritebuf);
+		if (logThis) {
+			termdiag("papt_write #%d va=%#llx size=%zu pa=%#llx walkErrno=%d alias=%#llx direct_kwrite=%p",
+				index, curKaddr, curSize, pa, walkErrno, alias, (void *)gPrimitives.kwritebuf);
+			termdiag_dump_translation("papt_write_target", curKaddr);
+			if (alias) {
+				termdiag_dump_translation("papt_write_alias", alias);
+			}
 		}
 		if (alias != 0) {
 			pr = gPrimitives.kwritebuf(alias, input + (curKaddr - kaddr), curSize);
@@ -46,6 +58,9 @@ static int _kwritebuf_papt(uint64_t kaddr, const void *input, size_t size)
 			// Fall back to the primitive's normal virtual write if this address
 			// cannot be translated through the kernel page tables.
 			pr = gPrimitives.kwritebuf(curKaddr, input + (curKaddr - kaddr), curSize);
+		}
+		if (logThis) {
+			termdiag("papt_write #%d returned pr=%d", index, pr);
 		}
 		return pr == 0;
 	});

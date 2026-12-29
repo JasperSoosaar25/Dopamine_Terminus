@@ -10,71 +10,85 @@
 #include <fcntl.h>
 #include <string.h>
 #include <os/log.h>
+#include <sys/time.h>
 
 struct tt_level arm_tt_level[4];
 
 static char gDiagLogPath[512] = {0};
-static int gDiagLogFd = -1;
-static int gDiagOpenFailureLogged = 0;
 
-void termdiag_set_path(const char *path)
+// Open/write/fsync/close per line so a descriptor closed or reused elsewhere
+// (e.g. during socket carrier setup) can never silently swallow diagnostics.
+static void termdiag_write_line(const char *line)
 {
-	if (!path || !path[0]) return;
-	snprintf(gDiagLogPath, sizeof(gDiagLogPath), "%s", path);
-	if (gDiagLogFd >= 0) {
-		close(gDiagLogFd);
-		gDiagLogFd = -1;
-	}
-	gDiagLogFd = open(gDiagLogPath, O_WRONLY | O_CREAT | O_APPEND, 0644);
-	int savedErrno = errno;
-	printf("[TERMDIAG] path_set path=%s fd=%d errno=%d\n", gDiagLogPath, gDiagLogFd, savedErrno);
-	fflush(stdout);
-	os_log(OS_LOG_DEFAULT, "[TERMDIAG] path_set path=%{public}s fd=%d errno=%d",
-		gDiagLogPath, gDiagLogFd, savedErrno);
-	if (gDiagLogFd >= 0) {
-		dprintf(gDiagLogFd, "[TERMDIAG] path_set path=%s pid=%d\n", gDiagLogPath, getpid());
-		fsync(gDiagLogFd);
-	}
-}
-
-void termdiag(const char *fmt, ...)
-{
-	char buf[1200];
-	va_list ap;
-	va_start(ap, fmt);
-	vsnprintf(buf, sizeof(buf), fmt, ap);
-	va_end(ap);
-
-	printf("[TERMDIAG] %s\n", buf);
-	fflush(stdout);
-	os_log(OS_LOG_DEFAULT, "[TERMDIAG] %{public}s", buf);
-
-	// Prefer the explicit app Documents path set by exploit_init (via
-	// NSSearchPathForDirectoriesInDomains), because HOME changes after
-	// elevatePrivileges and container UUIDs can change across reinstalls.
 	if (!gDiagLogPath[0]) {
 		const char *home = getenv("HOME");
 		if (home && home[0]) {
 			snprintf(gDiagLogPath, sizeof(gDiagLogPath), "%s/Documents/terminus_diag.log", home);
 		}
 	}
-	if (gDiagLogPath[0]) {
-		if (gDiagLogFd < 0) {
-			gDiagLogFd = open(gDiagLogPath, O_WRONLY | O_CREAT | O_APPEND, 0644);
-			if (gDiagLogFd < 0 && gDiagOpenFailureLogged < 8) {
-				gDiagOpenFailureLogged++;
-				int e = errno;
-				printf("[TERMDIAG] open failed path=%s errno=%d\n", gDiagLogPath, e);
-				fflush(stdout);
-				os_log(OS_LOG_DEFAULT, "[TERMDIAG] open failed path=%{public}s errno=%d",
-					gDiagLogPath, e);
-			}
-		}
-		if (gDiagLogFd >= 0) {
-			dprintf(gDiagLogFd, "[TERMDIAG] %s\n", buf);
-			fsync(gDiagLogFd);
-		}
+	if (!gDiagLogPath[0]) return;
+
+	int fd = open(gDiagLogPath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+	if (fd < 0) return;
+	const char *p = line;
+	size_t left = strlen(line);
+	while (left > 0) {
+		ssize_t n = write(fd, p, left);
+		if (n < 0 && errno == EINTR) continue;
+		if (n <= 0) break;
+		p += n;
+		left -= (size_t)n;
 	}
+	fsync(fd);
+	close(fd);
+}
+
+void termdiag_set_path(const char *path)
+{
+	int savedErrno = errno;
+	if (!path || !path[0]) {
+		errno = savedErrno;
+		return;
+	}
+	snprintf(gDiagLogPath, sizeof(gDiagLogPath), "%s", path);
+	struct timeval tv;
+	gettimeofday(&tv, NULL);
+	char line[700];
+	int n = snprintf(line, sizeof(line),
+		"[TERMDIAG] %lld.%06d path_set path=%s pid=%d\n",
+		(long long)tv.tv_sec, (int)tv.tv_usec, gDiagLogPath, getpid());
+	if (n > 0) termdiag_write_line(line);
+	printf("[TERMDIAG] path_set path=%s pid=%d\n", gDiagLogPath, getpid());
+	fflush(stdout);
+	os_log(OS_LOG_DEFAULT, "[TERMDIAG] path_set path=%{public}s pid=%d",
+		gDiagLogPath, getpid());
+	errno = savedErrno;
+}
+
+void termdiag(const char *fmt, ...)
+{
+	int savedErrno = errno;
+	char buf[1200];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+
+	struct timeval tv;
+	gettimeofday(&tv, NULL);
+
+	printf("[TERMDIAG] %lld.%06d %s\n", (long long)tv.tv_sec, (int)tv.tv_usec, buf);
+	fflush(stdout);
+	os_log(OS_LOG_DEFAULT, "[TERMDIAG] %{public}s", buf);
+
+	// Prefer the explicit app Documents path set by exploit_init (via
+	// NSSearchPathForDirectoriesInDomains), because HOME changes after
+	// elevatePrivileges and container UUIDs can change across reinstalls.
+	char line[1400];
+	int n = snprintf(line, sizeof(line), "[TERMDIAG] %lld.%06d %s\n",
+		(long long)tv.tv_sec, (int)tv.tv_usec, buf);
+	if (n > 0) termdiag_write_line(line);
+	errno = savedErrno;
 }
 
 // Address translation physical <-> virtual
@@ -238,8 +252,49 @@ uint64_t kvtophys(uint64_t va)
 	return vtophys(kconstant(cpuTTEP), va);
 }
 
+void termdiag_dump_translation(const char *tag, uint64_t va)
+{
+	if (!arm_tt_level[3].indexMask) {
+		termdiag("%s va=%#llx arm_tt_level not initialized", tag, va);
+		return;
+	}
+	uint64_t root = kconstant(cpuTTEP);
+	bool physical = !(root & 0xf000000000000000ULL);
+	uint64_t level = PMAP_TT_L3_LEVEL;
+	uint64_t leafEntry = 0;
+	errno = 0;
+	uint64_t pa = vtophys_lvl(root, va, &level, &leafEntry);
+	int walkErrno = errno;
+	uint64_t pte = 0;
+	if (leafEntry) {
+		pte = physical ? physread64(leafEntry) : kread64(leafEntry);
+	}
+	termdiag("%s va=%#llx root=%#llx physRoot=%d pa=%#llx leafLevel=%llu leafEntry=%#llx pte=%#llx ap=%llu valid=%llu type=%llu errno=%d",
+		tag, va, root, physical, pa, level, leafEntry, pte,
+		(pte >> 6) & 3ULL, pte & 1ULL, (pte >> 1) & 1ULL, walkErrno);
+
+	if (pa) {
+		uint64_t frameTableSym = ksymbol(libsptm_frame_table);
+		uint64_t frameTable = frameTableSym ? kread64(frameTableSym) : 0;
+		if (frameTable) {
+			uint64_t pageMask = vm_real_kernel_page_size ? (vm_real_kernel_page_size - 1) : 0x3fffULL;
+			uint64_t pagePa = pa & ~pageMask;
+			uint64_t paIdx = pa_index(pagePa);
+			uint64_t frame = frameTable + (paIdx * 16);
+			uint64_t first16 = kread64(frame);
+			uint8_t type = kread8(frame + koffsetof(sptm_frame, type));
+			uint8_t flevel = kread8(frame + koffsetof(sptm_frame, level));
+			uint16_t nested = kread16(frame + koffsetof(sptm_frame, nested_refcnt));
+			uint16_t mapping = kread16(frame + koffsetof(sptm_frame, mapping_refcnt));
+			termdiag("%s frame pa=%#llx paIdx=%llu frame=%#llx first16=%#llx type=%u level=%u nested=%u mapping=%u",
+				tag, pagePa, paIdx, frame, first16, type, flevel, nested, mapping);
+		}
+	}
+}
+
 void libjailbreak_translation_init(void)
 {
+	termdiag("translation_init ENTER");
 	// A9+: Kernel uses 16K pages
 	if (vm_real_kernel_page_size == 0x4000) {
 		arm_tt_level[0] = (struct tt_level){
@@ -417,4 +472,7 @@ void libjailbreak_translation_init(void)
 	}
 	termdiag("kcall usesPACBypass=%llu is_kcall_available=%d", jbinfo(usesPACBypass), is_kcall_available());
 	termdiag("diag_file=%s/Documents/terminus_diag.log", getenv("HOME") ? getenv("HOME") : "(nohome)");
+	termdiag("translation_init DONE phystokv=%p vtophys=%p kread=%p kwrite=%p",
+		(void *)gPrimitives.phystokv, (void *)gPrimitives.vtophys,
+		(void *)gPrimitives.kreadbuf, (void *)gPrimitives.kwritebuf);
 }
