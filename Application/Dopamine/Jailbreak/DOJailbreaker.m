@@ -184,7 +184,8 @@ typedef NS_ENUM(NSInteger, JBErrorCode) {
     }
     if (!pplBypass && [DOEnvironmentManager sharedManager].isPPLBypassRequired) {
         if ([DOEnvironmentManager sharedManager].isSPTM) {
-            return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedExploitation userInfo:@{NSLocalizedDescriptionKey:@"SPTM bypass is required but we did not find any"}];
+            // No public SPTM bypass on A14+ yet; Terminus still gives us kread/kwrite
+            // so continue without a PPL/SPTM bypass instead of failing here.
         }
         else {
             return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedExploitation userInfo:@{NSLocalizedDescriptionKey:@"PPL bypass is required but we did not find any"}];
@@ -208,16 +209,21 @@ typedef NS_ENUM(NSInteger, JBErrorCode) {
     }
 
     if ([[DOEnvironmentManager sharedManager] isPPLBypassRequired]) {
-        if ([DOEnvironmentManager sharedManager].isSPTM) {
-            [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:DOLocalizedString(@"Bypassing SPTM (%@)"), pplBypass.name] debug:NO];
+        if (!pplBypass) {
+            [[DOUIManager sharedInstance] sendLog:@"No SPTM bypass available — continuing with Terminus kernel R/W only" debug:NO];
         }
         else {
-            [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:DOLocalizedString(@"Bypassing PPL (%@)"), pplBypass.name] debug:NO];
-        }
+            if ([DOEnvironmentManager sharedManager].isSPTM) {
+                [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:DOLocalizedString(@"Bypassing SPTM (%@)"), pplBypass.name] debug:NO];
+            }
+            else {
+                [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:DOLocalizedString(@"Bypassing PPL (%@)"), pplBypass.name] debug:NO];
+            }
 
-        if ([pplBypass load] != 0) {[pacBypass cleanup]; [kernelExploit cleanup]; return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedLoadingExploit userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithFormat:@"Failed to load PPL bypass: %s", dlerror()]}];};
-        if ([pplBypass run] != 0) {[pacBypass cleanup]; [kernelExploit cleanup]; return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedExploitation userInfo:@{NSLocalizedDescriptionKey:@"Failed to bypass PPL"}];}
-        // At this point we presume the PPL bypass gave us unrestricted phys write primitives
+            if ([pplBypass load] != 0) {[pacBypass cleanup]; [kernelExploit cleanup]; return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedLoadingExploit userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithFormat:@"Failed to load PPL bypass: %s", dlerror()]}];};
+            if ([pplBypass run] != 0) {[pacBypass cleanup]; [kernelExploit cleanup]; return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedExploitation userInfo:@{NSLocalizedDescriptionKey:@"Failed to bypass PPL"}];}
+            // At this point we presume the PPL bypass gave us unrestricted phys write primitives
+        }
     }
     
     if (![DOEnvironmentManager sharedManager].isArm64e) {

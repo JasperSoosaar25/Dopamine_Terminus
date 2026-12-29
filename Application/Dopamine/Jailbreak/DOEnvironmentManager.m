@@ -788,6 +788,12 @@ extern char **environ;
             if (![self isPPLBypassRequired] || [exploitManager availableExploitsForType:EXPLOIT_TYPE_PPL].count) {
                 return true;
             }
+            // A15/A16/A17 SPTM devices on iOS 27 have a working Terminus kernel R/W exploit
+            // but no public SPTM bypass yet. Allow the jailbreak attempt so Terminus can
+            // run and bootstrap as far as kernel R/W permits.
+            if ([self isSPTM] && [exploitManager selectedKernelExploit]) {
+                return true;
+            }
         }
     }
     

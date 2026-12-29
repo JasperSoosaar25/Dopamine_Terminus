@@ -199,7 +199,8 @@ int libjailbreak_physrw_pte_init(bool receivedHandoff, uint64_t asidPtr)
 	if (pthread_mutex_init(&gLock, NULL) != 0) return -8;
 
 	if (!receivedHandoff) {
-		physrw_pte_handoff(getpid(), (uint64_t *)&gAsid);
+		int r = physrw_pte_handoff(getpid(), (uint64_t *)&gAsid);
+		if (r != 0) return r;
 	}
 	else {
 		gAsid = (void *)asidPtr;
