@@ -58,57 +58,45 @@ static int gPaptReqPending = 0;
 static int gPaptReqDone = 0;
 static PaptRequest gPaptReq;
 
-static int papt_write_raw_direct(uint64_t kaddr, const void *input, size_t size);
+// Write to a normal kernel virtual mapping from the calling thread. Used to
+// patch the helper's saved PPERM in its thread_t (ordinary writable zone
+// memory), not via the selector2 aperture alias, because selector2 itself is
+// read-only in the caller's PPERM until the helper switch-in installs 0xb.
+static int papt_write_virtual_direct(uint64_t kaddr, const void *input, size_t size)
+{
+	if (!gPrimitives.kwritebuf) return -1;
+	return gPrimitives.kwritebuf(kaddr, input, size);
+}
 
 // Wait until the idle helper has actually blocked in the kernel, patch its
 // saved PPERM nibble, then verify it stuck across a short settle delay.
 static int papt_patch_helper_pperm(int verbose)
 {
 	if (!gPaptHelperKThread) return -1;
+	uint64_t va = gPaptHelperKThread + PAPT_SAVED_PPERM_OFF;
 	for (int attempt = 0; attempt < 10; attempt++) {
 		usleep(2000);
-		uint64_t saved = kread64(gPaptHelperKThread + PAPT_SAVED_PPERM_OFF);
+		uint64_t saved = kread64(va);
 		uint64_t patched = (saved & ~PAPT_PPERM_NIBBLE_MASK) | PAPT_PPERM_NIBBLE_RW;
 		int wr = 0;
 		if (patched != saved) {
-			wr = papt_write_raw_direct(gPaptHelperKThread + PAPT_SAVED_PPERM_OFF, &patched, 8);
+			wr = papt_write_virtual_direct(va, &patched, 8);
 		}
 		usleep(300);
-		uint64_t after = kread64(gPaptHelperKThread + PAPT_SAVED_PPERM_OFF);
+		uint64_t after = kread64(va);
 		if ((after & PAPT_PPERM_NIBBLE_MASK) == PAPT_PPERM_NIBBLE_RW) {
 			if (verbose) {
-				termdiag("papt_dispatch: patch saved=%#llx wanted=%#llx wr=%d readback=%#llx attempt=%d",
-					saved, patched, wr, after, attempt);
+				termdiag("papt_dispatch: patch va=%#llx saved=%#llx wanted=%#llx wr=%d readback=%#llx attempt=%d",
+					va, saved, patched, wr, after, attempt);
 			}
 			return 0;
 		}
 		if (verbose) {
-			termdiag("papt_dispatch: patch retry saved=%#llx wanted=%#llx wr=%d after=%#llx attempt=%d",
-				saved, patched, wr, after, attempt);
+			termdiag("papt_dispatch: patch retry va=%#llx saved=%#llx wanted=%#llx wr=%d after=%#llx attempt=%d",
+				va, saved, patched, wr, after, attempt);
 		}
 	}
 	return -1;
-}
-
-// Direct physical-aperture write from the calling thread (no helper dispatch).
-static int papt_write_raw_direct(uint64_t kaddr, const void *input, size_t size)
-{
-	int pr = 0;
-	uint64_t cur = kaddr;
-	size_t left = size;
-	while (left > 0 && pr == 0) {
-		uint64_t pageOff = cur & (vm_real_kernel_page_size - 1);
-		size_t chunk = left;
-		size_t pageLeft = (size_t)(vm_real_kernel_page_size - pageOff);
-		if (chunk > pageLeft) chunk = pageLeft;
-		uint64_t pa = kvtophys(cur);
-		uint64_t alias = pa ? phystokv(pa) : 0;
-		uint64_t dst = alias ? alias : cur;
-		pr = gPrimitives.kwritebuf(dst, (const uint8_t *)input + (cur - kaddr), chunk);
-		cur += chunk;
-		left -= chunk;
-	}
-	return pr;
 }
 
 // Runs requests on the helper thread. The helper is blocked on gPaptReqCond
@@ -137,6 +125,10 @@ static void *papt_helper_main(void *arg)
 			int r = gPrimitives.kwritebuf(dst, c->src, c->size);
 			c->result = r;
 			if (r != 0 && pr == 0) pr = r;
+		}
+		if (reqCopy.doLog) {
+			termdiag("papt_helper: completed count=%d result=%d",
+				reqCopy.count, pr);
 		}
 
 		pthread_mutex_lock(&gPaptStateMutex);
@@ -318,8 +310,10 @@ static int _kwritebuf_papt(uint64_t kaddr, const void *input, size_t size)
 
 void primitives_pperm_selftest(void)
 {
-	termdiag("pperm_selftest: ENTER helperStarted=%d helperThread=%#llx",
-		gPaptHelperStarted, gPaptHelperKThread);
+	termdiag("pperm_selftest: ENTER helperStarted=%d helperThread=%#llx gUsePaptWrites=%d kwritebuf=%p vtophys=%p phystokv=%p cpuTTEP=%#llx",
+		gPaptHelperStarted, gPaptHelperKThread, gUsePaptWrites,
+		(void *)gPrimitives.kwritebuf, (void *)gPrimitives.vtophys,
+		(void *)gPrimitives.phystokv, kconstant(cpuTTEP));
 	if (!gPaptHelperStarted) {
 		papt_helper_start();
 		termdiag("pperm_selftest: after start helperStarted=%d helperThread=%#llx",
@@ -354,8 +348,8 @@ void primitives_pperm_selftest(void)
 	int r = kwrite32(target, orig);
 	uint32_t after = kread32(target);
 	uint64_t helperAfter = gPaptHelperKThread ? kread64(gPaptHelperKThread + PAPT_SAVED_PPERM_OFF) : 0;
-	termdiag("pperm_selftest: kwrite32 same-value returned %d readback=%#x helperSavedAfter=%#llx",
-		r, after, helperAfter);
+	termdiag("pperm_selftest: kwrite32 same-value returned %d readback=%#x helperSavedAfter=%#llx papt=%d",
+		r, after, helperAfter, primitives_uses_papt_writes());
 }
 
 // Wrappers physical <-> virtual

@@ -16,67 +16,35 @@
 struct tt_level arm_tt_level[4];
 
 static char gDiagLogPath[512] = {0};
-static int gDiagFd = -1;
-static pthread_mutex_t gDiagMutex = PTHREAD_MUTEX_INITIALIZER;
+static char gDiagLogPath2[512] = {0};
 
-static int termdiag_open_fd_locked(void)
+// Open/write/FULLFSYNC/close per line to two independent paths. No persistent
+// fd to be closed/reused by socket setup, no mutex to deadlock, and the disk
+// write happens BEFORE printf/os_log in case either logging call stalls.
+static void termdiag_write_one(const char *path, const char *line)
 {
-	if (gDiagFd >= 0) return gDiagFd;
-	if (!gDiagLogPath[0]) {
-		const char *home = getenv("HOME");
-		if (home && home[0]) {
-			snprintf(gDiagLogPath, sizeof(gDiagLogPath), "%s/Documents/terminus_diag.log", home);
-		}
+	if (!path || !path[0] || !line) return;
+	int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+	if (fd < 0) return;
+	const char *p = line;
+	size_t left = strlen(line);
+	while (left > 0) {
+		ssize_t n = write(fd, p, left);
+		if (n < 0 && errno == EINTR) continue;
+		if (n <= 0) break;
+		p += n;
+		left -= (size_t)n;
 	}
-	if (!gDiagLogPath[0]) return -1;
-	gDiagFd = open(gDiagLogPath, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
-	if (gDiagFd < 0) {
-		int err = errno;
-		os_log(OS_LOG_DEFAULT, "[TERMDIAG] open FAILED errno=%d path=%{public}s", err, gDiagLogPath);
-	}
-	return gDiagFd;
+	fsync(fd);
+	fcntl(fd, F_FULLFSYNC, 0);
+	close(fd);
 }
 
-// Keep a durable descriptor open across lines (fall back to reopening if the
-// descriptor was closed or reused elsewhere, e.g. during socket setup).
 static void termdiag_write_line(const char *line)
 {
-	pthread_mutex_lock(&gDiagMutex);
 	int savedErrno = errno;
-	int fd = termdiag_open_fd_locked();
-	if (fd < 0) {
-		pthread_mutex_unlock(&gDiagMutex);
-		errno = savedErrno;
-		return;
-	}
-	for (int attempt = 0; attempt < 2; attempt++) {
-		const char *p = line;
-		size_t left = strlen(line);
-		int werr = 0;
-		while (left > 0) {
-			ssize_t n = write(fd, p, left);
-			if (n < 0 && errno == EINTR) continue;
-			if (n <= 0) {
-				werr = n < 0 ? errno : EIO;
-				break;
-			}
-			p += n;
-			left -= (size_t)n;
-		}
-		if (werr == 0) {
-			if (fsync(fd) != 0 && errno != EINVAL && errno != ENOTSUP) {
-				os_log(OS_LOG_DEFAULT, "[TERMDIAG] fsync failed errno=%d fd=%d", errno, fd);
-			}
-			break;
-		}
-		os_log(OS_LOG_DEFAULT, "[TERMDIAG] write FAILED errno=%d fd=%d path=%{public}s",
-			werr, fd, gDiagLogPath);
-		close(fd);
-		gDiagFd = -1;
-		fd = termdiag_open_fd_locked();
-		if (fd < 0) break;
-	}
-	pthread_mutex_unlock(&gDiagMutex);
+	termdiag_write_one(gDiagLogPath, line);
+	if (gDiagLogPath2[0]) termdiag_write_one(gDiagLogPath2, line);
 	errno = savedErrno;
 }
 
@@ -87,18 +55,11 @@ void termdiag_set_path(const char *path)
 		errno = savedErrno;
 		return;
 	}
-	pthread_mutex_lock(&gDiagMutex);
-	if (gDiagFd >= 0) {
-		close(gDiagFd);
-		gDiagFd = -1;
-	}
 	snprintf(gDiagLogPath, sizeof(gDiagLogPath), "%s", path);
-	termdiag_open_fd_locked();
-	pthread_mutex_unlock(&gDiagMutex);
 
 	struct timeval tv;
 	gettimeofday(&tv, NULL);
-	char line[700];
+	char line[900];
 	int n = snprintf(line, sizeof(line),
 		"[TERMDIAG] %lld.%06d path_set path=%s pid=%d\n",
 		(long long)tv.tv_sec, (int)tv.tv_usec, gDiagLogPath, getpid());
@@ -107,6 +68,25 @@ void termdiag_set_path(const char *path)
 	fflush(stdout);
 	os_log(OS_LOG_DEFAULT, "[TERMDIAG] path_set path=%{public}s pid=%d",
 		gDiagLogPath, getpid());
+	errno = savedErrno;
+}
+
+void termdiag_set_secondary_path(const char *path)
+{
+	int savedErrno = errno;
+	if (!path || !path[0]) {
+		gDiagLogPath2[0] = 0;
+		errno = savedErrno;
+		return;
+	}
+	snprintf(gDiagLogPath2, sizeof(gDiagLogPath2), "%s", path);
+	struct timeval tv;
+	gettimeofday(&tv, NULL);
+	char line[900];
+	int n = snprintf(line, sizeof(line),
+		"[TERMDIAG] %lld.%06d secondary_path path=%s pid=%d\n",
+		(long long)tv.tv_sec, (int)tv.tv_usec, gDiagLogPath2, getpid());
+	if (n > 0) termdiag_write_line(line);
 	errno = savedErrno;
 }
 
@@ -122,17 +102,14 @@ void termdiag(const char *fmt, ...)
 	struct timeval tv;
 	gettimeofday(&tv, NULL);
 
-	printf("[TERMDIAG] %lld.%06d %s\n", (long long)tv.tv_sec, (int)tv.tv_usec, buf);
-	fflush(stdout);
-	os_log(OS_LOG_DEFAULT, "[TERMDIAG] %{public}s", buf);
-
-	// Prefer the explicit app Documents path set by exploit_init (via
-	// NSSearchPathForDirectoriesInDomains), because HOME changes after
-	// elevatePrivileges and container UUIDs can change across reinstalls.
 	char line[1400];
 	int n = snprintf(line, sizeof(line), "[TERMDIAG] %lld.%06d %s\n",
 		(long long)tv.tv_sec, (int)tv.tv_usec, buf);
 	if (n > 0) termdiag_write_line(line);
+
+	printf("[TERMDIAG] %lld.%06d %s\n", (long long)tv.tv_sec, (int)tv.tv_usec, buf);
+	fflush(stdout);
+	os_log(OS_LOG_DEFAULT, "[TERMDIAG] %{public}s", buf);
 	errno = savedErrno;
 }
 

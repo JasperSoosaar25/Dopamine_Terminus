@@ -198,6 +198,11 @@ typedef NS_ENUM(NSInteger, JBErrorCode) {
     
     jbinfo_initialize_boot_constants();
     libjailbreak_translation_init();
+    if (primitives_uses_papt_writes()) {
+        termdiag("doExploitation: calling deferred pperm_selftest");
+        primitives_pperm_selftest();
+        termdiag("doExploitation: deferred pperm_selftest returned");
+    }
     libjailbreak_IOSurface_primitives_init();
     termdiag("doExploitation: after init kread=%p kwrite=%p physread=%p physwrite=%p phystokv=%p vtophys=%p kalloc_g=%p kalloc_l=%p kfree=%p kmap=%p kcall=%p kexec=%p physaccess=%p",
         (void *)gPrimitives.kreadbuf, (void *)gPrimitives.kwritebuf,

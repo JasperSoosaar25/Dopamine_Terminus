@@ -22,5 +22,6 @@ void termdiag_dump_translation(const char *tag, uint64_t va);
 void libjailbreak_translation_init(void);
 void termdiag(const char *fmt, ...);
 void termdiag_set_path(const char *path);
+void termdiag_set_secondary_path(const char *path);
 
 #endif
