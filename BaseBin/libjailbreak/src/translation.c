@@ -11,36 +11,73 @@
 #include <string.h>
 #include <os/log.h>
 #include <sys/time.h>
+#include <pthread.h>
 
 struct tt_level arm_tt_level[4];
 
 static char gDiagLogPath[512] = {0};
+static int gDiagFd = -1;
+static pthread_mutex_t gDiagMutex = PTHREAD_MUTEX_INITIALIZER;
 
-// Open/write/fsync/close per line so a descriptor closed or reused elsewhere
-// (e.g. during socket carrier setup) can never silently swallow diagnostics.
-static void termdiag_write_line(const char *line)
+static int termdiag_open_fd_locked(void)
 {
+	if (gDiagFd >= 0) return gDiagFd;
 	if (!gDiagLogPath[0]) {
 		const char *home = getenv("HOME");
 		if (home && home[0]) {
 			snprintf(gDiagLogPath, sizeof(gDiagLogPath), "%s/Documents/terminus_diag.log", home);
 		}
 	}
-	if (!gDiagLogPath[0]) return;
-
-	int fd = open(gDiagLogPath, O_WRONLY | O_CREAT | O_APPEND, 0644);
-	if (fd < 0) return;
-	const char *p = line;
-	size_t left = strlen(line);
-	while (left > 0) {
-		ssize_t n = write(fd, p, left);
-		if (n < 0 && errno == EINTR) continue;
-		if (n <= 0) break;
-		p += n;
-		left -= (size_t)n;
+	if (!gDiagLogPath[0]) return -1;
+	gDiagFd = open(gDiagLogPath, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+	if (gDiagFd < 0) {
+		int err = errno;
+		os_log(OS_LOG_DEFAULT, "[TERMDIAG] open FAILED errno=%d path=%{public}s", err, gDiagLogPath);
 	}
-	fsync(fd);
-	close(fd);
+	return gDiagFd;
+}
+
+// Keep a durable descriptor open across lines (fall back to reopening if the
+// descriptor was closed or reused elsewhere, e.g. during socket setup).
+static void termdiag_write_line(const char *line)
+{
+	pthread_mutex_lock(&gDiagMutex);
+	int savedErrno = errno;
+	int fd = termdiag_open_fd_locked();
+	if (fd < 0) {
+		pthread_mutex_unlock(&gDiagMutex);
+		errno = savedErrno;
+		return;
+	}
+	for (int attempt = 0; attempt < 2; attempt++) {
+		const char *p = line;
+		size_t left = strlen(line);
+		int werr = 0;
+		while (left > 0) {
+			ssize_t n = write(fd, p, left);
+			if (n < 0 && errno == EINTR) continue;
+			if (n <= 0) {
+				werr = n < 0 ? errno : EIO;
+				break;
+			}
+			p += n;
+			left -= (size_t)n;
+		}
+		if (werr == 0) {
+			if (fsync(fd) != 0 && errno != EINVAL && errno != ENOTSUP) {
+				os_log(OS_LOG_DEFAULT, "[TERMDIAG] fsync failed errno=%d fd=%d", errno, fd);
+			}
+			break;
+		}
+		os_log(OS_LOG_DEFAULT, "[TERMDIAG] write FAILED errno=%d fd=%d path=%{public}s",
+			werr, fd, gDiagLogPath);
+		close(fd);
+		gDiagFd = -1;
+		fd = termdiag_open_fd_locked();
+		if (fd < 0) break;
+	}
+	pthread_mutex_unlock(&gDiagMutex);
+	errno = savedErrno;
 }
 
 void termdiag_set_path(const char *path)
@@ -50,7 +87,15 @@ void termdiag_set_path(const char *path)
 		errno = savedErrno;
 		return;
 	}
+	pthread_mutex_lock(&gDiagMutex);
+	if (gDiagFd >= 0) {
+		close(gDiagFd);
+		gDiagFd = -1;
+	}
 	snprintf(gDiagLogPath, sizeof(gDiagLogPath), "%s", path);
+	termdiag_open_fd_locked();
+	pthread_mutex_unlock(&gDiagMutex);
+
 	struct timeval tv;
 	gettimeofday(&tv, NULL);
 	char line[700];

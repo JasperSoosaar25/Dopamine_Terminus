@@ -22,6 +22,7 @@ void enumerate_pages(uint64_t start, size_t size, uint64_t pageSize, bool (^bloc
 
 void primitives_set_papt_writes(bool enabled);
 bool primitives_uses_papt_writes(void);
+void primitives_pperm_selftest(void);
 int kreadbuf(uint64_t kaddr, void* output, size_t size);
 int kwritebuf(uint64_t kaddr, const void* input, size_t size);
 int physreadbuf(uint64_t physaddr, void* output, size_t size);
