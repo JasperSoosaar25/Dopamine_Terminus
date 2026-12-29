@@ -20,5 +20,6 @@ uint64_t vtophys(uint64_t tte_ttep, uint64_t va);
 uint64_t kvtophys(uint64_t va);
 void libjailbreak_translation_init(void);
 void termdiag(const char *fmt, ...);
+void termdiag_set_path(const char *path);
 
 #endif

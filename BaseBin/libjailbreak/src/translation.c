@@ -13,6 +13,30 @@
 
 struct tt_level arm_tt_level[4];
 
+static char gDiagLogPath[512] = {0};
+static int gDiagLogFd = -1;
+static int gDiagOpenFailureLogged = 0;
+
+void termdiag_set_path(const char *path)
+{
+	if (!path || !path[0]) return;
+	snprintf(gDiagLogPath, sizeof(gDiagLogPath), "%s", path);
+	if (gDiagLogFd >= 0) {
+		close(gDiagLogFd);
+		gDiagLogFd = -1;
+	}
+	gDiagLogFd = open(gDiagLogPath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+	int savedErrno = errno;
+	printf("[TERMDIAG] path_set path=%s fd=%d errno=%d\n", gDiagLogPath, gDiagLogFd, savedErrno);
+	fflush(stdout);
+	os_log(OS_LOG_DEFAULT, "[TERMDIAG] path_set path=%{public}s fd=%d errno=%d",
+		gDiagLogPath, gDiagLogFd, savedErrno);
+	if (gDiagLogFd >= 0) {
+		dprintf(gDiagLogFd, "[TERMDIAG] path_set path=%s pid=%d\n", gDiagLogPath, getpid());
+		fsync(gDiagLogFd);
+	}
+}
+
 void termdiag(const char *fmt, ...)
 {
 	char buf[1200];
@@ -25,21 +49,30 @@ void termdiag(const char *fmt, ...)
 	fflush(stdout);
 	os_log(OS_LOG_DEFAULT, "[TERMDIAG] %{public}s", buf);
 
-	// Cache the initial path: elevatePrivileges changes HOME to /var/root, but
-	// the app container Documents directory remains the stable place to pull logs.
-	static char gDiagLogPath[512] = {0};
+	// Prefer the explicit app Documents path set by exploit_init (via
+	// NSSearchPathForDirectoriesInDomains), because HOME changes after
+	// elevatePrivileges and container UUIDs can change across reinstalls.
 	if (!gDiagLogPath[0]) {
 		const char *home = getenv("HOME");
-		if (home) {
+		if (home && home[0]) {
 			snprintf(gDiagLogPath, sizeof(gDiagLogPath), "%s/Documents/terminus_diag.log", home);
 		}
 	}
 	if (gDiagLogPath[0]) {
-		int fd = open(gDiagLogPath, O_WRONLY | O_CREAT | O_APPEND, 0644);
-		if (fd >= 0) {
-			dprintf(fd, "[TERMDIAG] %s\n", buf);
-			fsync(fd);
-			close(fd);
+		if (gDiagLogFd < 0) {
+			gDiagLogFd = open(gDiagLogPath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+			if (gDiagLogFd < 0 && gDiagOpenFailureLogged < 8) {
+				gDiagOpenFailureLogged++;
+				int e = errno;
+				printf("[TERMDIAG] open failed path=%s errno=%d\n", gDiagLogPath, e);
+				fflush(stdout);
+				os_log(OS_LOG_DEFAULT, "[TERMDIAG] open failed path=%{public}s errno=%d",
+					gDiagLogPath, e);
+			}
+		}
+		if (gDiagLogFd >= 0) {
+			dprintf(gDiagLogFd, "[TERMDIAG] %s\n", buf);
+			fsync(gDiagLogFd);
 		}
 	}
 }

@@ -35,9 +35,9 @@ static int _kwritebuf_papt(uint64_t kaddr, const void *input, size_t size)
 	enumerate_pages(kaddr, size, vm_real_kernel_page_size, ^bool(uint64_t curKaddr, size_t curSize){
 		uint64_t pa = kvtophys(curKaddr);
 		uint64_t alias = pa ? phystokv(pa) : 0;
-		if (logCount++ < 80) {
-			termdiag("papt_write va=%#llx size=%zu pa=%#llx alias=%#llx direct_kwrite=%p",
-				curKaddr, curSize, pa, alias, (void *)gPrimitives.kwritebuf);
+		if (logCount++ < 200) {
+			termdiag("papt_write #%d va=%#llx size=%zu pa=%#llx alias=%#llx direct_kwrite=%p",
+				logCount, curKaddr, curSize, pa, alias, (void *)gPrimitives.kwritebuf);
 		}
 		if (alias != 0) {
 			pr = gPrimitives.kwritebuf(alias, input + (curKaddr - kaddr), curSize);
