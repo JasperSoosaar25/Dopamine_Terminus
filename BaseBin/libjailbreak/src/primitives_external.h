@@ -30,6 +30,10 @@ struct kernel_primitives {
 	int (*physaccess_mapped)(uint64_t pa, uint64_t size, kernel_map_accessor accessorBlock);
 	uint64_t (*vtophys)(uint64_t ttep, uint64_t va);
 	uint64_t (*phystokv)(uint64_t pa);
+	// Optional minimal socket-carrier store used by the A15 SPTM helper
+	// thread immediately after its saved PPERM is restored. It must not perform
+	// any syscall before the carrier append send().
+	int (*papt_raw_store)(uint64_t kaddr, const void *input, size_t size);
 };
 
 extern struct kernel_primitives gPrimitives;
